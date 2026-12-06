@@ -1,0 +1,72 @@
+---
+id: 20261207-44c7
+status: approved
+need: 20261206-bedf
+round: 1
+created: 2026-12-07
+approved: 2026-12-07
+---
+# round 1：多客户端寻址越界与跨帧大消息修复
+
+## 问题陈述
+
+两个生产阻断，调用方视角：
+
+1. 连接池场景下创建同类多个客户端实例时随机报"寻址越界"异常——不同 `client_count` 配置的实例相互污染选路状态，并发初始化时还会因锁竞争静默失败拿到空客户端。新服务接入与扩容被阻断（need FR-1）。
+2. 请求含 >100 条 repeated 字段（>64KB 量级）时响应空白——unary 调用报 "No response"，streaming 调用收到半截消息。数据静默丢失、无明确报错（need FR-4）。
+
+## 方案
+
+1. 客户端实例选路状态改为实例私有：任何 `client_count` 组合、任何并发时序下，每个实例只使用自己的连接组；初始化竞争失败方等待复用结果而非静默空手返回。
+2. 大消息双向完整传输：streaming 接收按 gRPC 消息边界（Length-Prefixed-Message）跨帧累积解析；unary 依赖 Swoole ≥4.8.14（含 swoole#5005 默认窗口修复，用户已确认生产版本满足）并做版本要求声明；消息超上限时返回明确 RESOURCE_EXHAUSTED 错误而非空白。
+3. 以上全部改动保持公开 API 向后兼容（need FR-5）。
+
+round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
+
+## 用户故事
+
+1. 作为调用方开发者，我想要同类多个客户端实例（不同 `client_count`）并发工作，以便服务扩容与新服务接入不被阻断。
+2. 作为调用方开发者，我想要 >100 条 repeated 字段的消息双向完整传输，以便大消息业务正常使用。
+3. 作为调用方开发者，我想要 streaming 大消息按消息边界完整解析，以便流式数据不半截丢失。
+4. 作为调用方开发者，我想要超限消息得到明确错误码，以便快速定位问题而非面对空白响应。
+5. 作为上游维护者，我想要修复不改变公开 API，以便平滑评审合入与调用方无感升级。
+
+## 实现决策
+
+1. **FR-1 选路去共享化**：客户端选择状态（当前经类级共享的协程上下文键存放随机下标）改为实例级私有，实例间互不可见；并发初始化采用"竞争加锁、失败方等待后复用已完成初始化"的语义，任何路径不得返回未初始化或空客户端组。（依据：need 背景①代码定位）
+2. **FR-4 streaming 接收按消息边界合并**：streaming 调用接收层做跨帧累积，按 5 字节 LPM 前缀（Compressed-Flag 1B + Message-Length 4B big-endian）拆分消息边界，攒满一条完整消息才交付解析；DATA 帧边界与消息边界无关联是规范明文（报告 20261206-5f53 §RQ-2a）；形态对标 grpc-java MessageDeframer / grpc-go parser 的跨帧累积 + 长度前置解析（报告 20261206-5f53 §RQ-2b）。
+3. **FR-4 unary 路径不重复造轮子**：Swoole 非 pipeline recv 已在 C 层聚合全部 DATA 帧至 END_STREAM（报告 20261206-00ff §1），库内不改 unary 接收逻辑；以 composer 平台建议与文档声明 Swoole ≥4.8.14（含 #5005 默认窗口 65535；生产版本已经用户确认满足，need A-1）。
+4. **FR-4 超限预检 fail-fast**：接收方向在读满消息体之前校验 LPM 长度字段，超上限即返回 RESOURCE_EXHAUSTED 明确错误（对标 grpc-go/grpc-java/C-core 三家官方行为，报告 20261206-5f53 §RQ-2b）；上限默认对齐生态（收 4MB、发不限）且可配置。
+5. **FR-5 横切约束**：改动不改变 `BaseClient` 公开方法签名、构造参数与既有 options 键语义；新增能力只增配置项不改变默认行为（D1 改拍后探活默认关闭属 round 2，本轮不引入任何默认行为变化）。
+
+## 测试决策
+
+- **seam**：沿用 `BaseClientTest` 先例——本地 Swoole 协程 mock server 假装 gRPC（端口 handler 注入响应），容器 mock 提供 ChannelPool；测试只写在该 seam，不穿实现内部。红绿循环：每个行为先写失败测试。
+- **FR-1 用例**：不同 `client_count`（如 3 与 1）同类实例并发（`Parallel` 先例；现有并发用例双方均为默认 count=1，恰好掩盖缺陷，须补跨 count 组合）；并发首次初始化竞争用例断言双方获得可用客户端。
+- **FR-4 用例**：mock server 返回 >64KB（>100 条 repeated 字段）响应、客户端发送 >100 条 repeated 请求，断言双向完整反序列化；streaming 大消息跨帧断言按边界完整解析；超限消息断言 RESOURCE_EXHAUSTED。复现实验（报告 20261206-00ff 残余）：大消息用例先在当前环境复现症状定红，修复后转绿；unary 窗口类症状若当前 Swoole 已含修复则直接绿（对应版本声明验证）。
+
+## 验收场景
+
+- [FR-1 | 工单级] Given 同类两个客户端实例分别配置 `client_count=3` 与 `client_count=1` 且并发初始化，When 各自发起 unary 请求，Then 均成功收发，无越界或 null 异常，选路互不污染。
+- [FR-1 | 工单级] Given 多协程同时首次触发同一实例的初始化（锁竞争），When 各自调用获取客户端，Then 全部获得已初始化可用客户端，无空数组或 null。
+- [FR-4 | 工单级] Given 服务端响应 >100 条 repeated 字段（>64KB、跨多个 DATA 帧），When unary 调用（Swoole ≥4.8.14），Then 消息完整反序列化且非空白。
+- [FR-4 | 工单级] Given streaming 响应单消息跨多个 DATA 帧，When 流式接收，Then 按 LPM 消息边界完整解析交付，无半截消息。
+- [FR-4 | 工单级] Given 客户端发送 >100 条 repeated 字段请求，When 服务端处理并回包，Then 请求侧完整送达、响应非空白。
+- [FR-4 | 工单级] Given 接收消息长度超上限（默认收 4MB），When 读到长度字段，Then 返回 RESOURCE_EXHAUSTED 明确错误，不空白、不挂起、不读满消息体。
+- [FR-5 | 工单级] Given 现有调用方式（构造签名、options 键、公开方法），When 升级到修复版本，Then 行为兼容、既有测试全绿。
+- [FR-4 | 集成级 | 人工：真实 gRPC 服务端（tests/Golang、tests/Mock node 先例）大消息双向验证依赖外部运行时，随承载票在具备环境的 CI 执行；本轮以 mock server 工单级场景先行验收] Given 真实 gRPC 服务端，When 大消息双向收发，Then 完整且反序列化正确。
+- [FR-2 | 集成级 | 人工：round 2 范围（探活与自动重建），本轮无实现可验收；场景随 round 2 spec 细化] 挂起。
+- [FR-3 | 集成级 | 人工：round 2 范围（假死请求限时明确错误），本轮无实现可验收] 挂起。
+- [FR-6 | 集成级 | 人工：round 2 范围（重建时旧流报错新流可用），本轮无实现可验收] 挂起。
+
+## 非目标
+
+- 探活与自动重建及其默认行为（FR-2/FR-3/FR-6，round 2）。
+- 流式调用的流内恢复（need 非目标）。
+- GrpcTransporter 的每请求新建客户端行为（need 范围仅三缺陷，未拍板不动）。
+
+## 备注
+
+- 输入：need 20261206-bedf（confirmed）；调研报告 20261206-00ff（根因）、20261206-5f53（协议与官方实现参照）；实现决策 1–4 均注明报告依据。
+- 无同类既有 spec 可校准粒度，本 spec 为该 need 首张。
+- 分轮范围经用户确认（2026-12-07「开round1」，靶心 FR-1+FR-4）。
