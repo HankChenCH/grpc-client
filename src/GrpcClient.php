@@ -88,6 +88,7 @@ class GrpcClient
             'ssl' => false,
             'ssl_host_name' => '',
             'credentials' => null,
+            'max_message_length' => MessageDeframer::DEFAULT_MAX_MESSAGE_LENGTH,
         ];
         $this->options = $options + $defaultOptions;
         $this->timeout = &$this->options['timeout'];
@@ -254,6 +255,15 @@ class GrpcClient
     public function getErrCode(): int
     {
         return $this->httpClient ? $this->httpClient->errCode : 0;
+    }
+
+    /**
+     * Receive-side message length limit used by the receive layer's LPM
+     * pre-check (send side stays unlimited).
+     */
+    public function getMaxMessageLength(): int
+    {
+        return (int) $this->options['max_message_length'];
     }
 
     public function ping(): bool
