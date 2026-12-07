@@ -38,6 +38,7 @@ round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
 3. **FR-4 unary 路径不重复造轮子**：Swoole 非 pipeline recv 已在 C 层聚合全部 DATA 帧至 END_STREAM（报告 20261206-00ff §1），库内不改 unary 接收逻辑；以 composer 平台建议与文档声明 Swoole ≥4.8.14（含 #5005 默认窗口 65535；生产版本已经用户确认满足，need A-1）。
 4. **FR-4 超限预检 fail-fast**：接收方向在读满消息体之前校验 LPM 长度字段，超上限即返回 RESOURCE_EXHAUSTED 明确错误（对标 grpc-go/grpc-java/C-core 三家官方行为，报告 20261206-5f53 §RQ-2b）；上限默认对齐生态（收 4MB、发不限）且可配置。
 5. **FR-5 横切约束**：改动不改变 `BaseClient` 公开方法签名、构造参数与既有 options 键语义；新增能力只增配置项不改变默认行为（D1 改拍后探活默认关闭属 round 2，本轮不引入任何默认行为变化）。
+6. **测试基建运行化（运行预检发现的缺口处置，2026-12-07 无人值守留痕）**：既有套件在独立仓库形态不可运行——composer.json 无 require-dev（上游拆分组件不携带 dev 依赖，dev 集在上游 monorepo 根），mockery、hyperf/di、协程化 phpunit 包装器（hyperf/testing 的 co-phpunit）均缺；裸 phpunit 在非协程环境跑 `Coroutine::create` 即 fatal（实测复现）。FR-5"既有测试全绿"前提先行运行化：require-dev 补 phpunit ^11.0、mockery ^1.0、hyperf/di ~3.2.0、hyperf/testing ~3.2.0（对齐上游 monorepo 3.2 约束，实测 RequestTest 3/3、BaseClientTest 6/6 绿），由首票承载；集成级两文件的外部服务端（node/go）属运行预演环境供给，不进票。
 
 ## 测试决策
 
@@ -54,6 +55,7 @@ round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
 - [FR-4 | 工单级] Given 客户端发送 >100 条 repeated 字段请求，When 服务端处理并回包，Then 请求侧完整送达、响应非空白。
 - [FR-4 | 工单级] Given 接收消息长度超上限（默认收 4MB），When 读到长度字段，Then 返回 RESOURCE_EXHAUSTED 明确错误，不空白、不挂起、不读满消息体。
 - [FR-5 | 工单级] Given 现有调用方式（构造签名、options 键、公开方法），When 升级到修复版本，Then 行为兼容、既有测试全绿。
+- [FR-5 | 工单级] Given 测试套件 dev 依赖补齐（require-dev 四项 + co-phpunit），When 运行既有套件，Then 套件可运行且单元级文件全绿（承载票 20261207-55af）。
 - [FR-4 | 集成级 | 人工：真实 gRPC 服务端（tests/Golang、tests/Mock node 先例）大消息双向验证依赖外部运行时，随承载票在具备环境的 CI 执行；本轮以 mock server 工单级场景先行验收] Given 真实 gRPC 服务端，When 大消息双向收发，Then 完整且反序列化正确。
 - [FR-2 | 集成级 | 人工：round 2 范围（探活与自动重建），本轮无实现可验收；场景随 round 2 spec 细化] 挂起。
 - [FR-3 | 集成级 | 人工：round 2 范围（假死请求限时明确错误），本轮无实现可验收] 挂起。
@@ -70,3 +72,4 @@ round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
 - 输入：need 20261206-bedf（confirmed）；调研报告 20261206-00ff（根因）、20261206-5f53（协议与官方实现参照）；实现决策 1–4 均注明报告依据。
 - 无同类既有 spec 可校准粒度，本 spec 为该 need 首张。
 - 分轮范围经用户确认（2026-12-07「开round1」，靶心 FR-1+FR-4）。
+- **缺口处置留痕（2026-12-07，无人值守 spec 修订）**：运行预检发现测试套件不可运行（require-dev 缺失 + 裸 phpunit 非协程 fatal + 集成两文件依赖外部服务端）。候选：①按 dev-spec 修订纪律补实现决策 6 并新开首票 55af（选用——保持 spec/票追溯链完整）；②编排侧私装依赖不改 composer.json（落选——vendor 与清单不一致、票 worktree 不可复制）；③停机问人（落选——无人值守纪律，缺口证据充分、上游 monorepo 提供权威约束）。集成级外部服务端由运行预演环境供给（docker 网络内 node/go 容器 + socat 转发，非仓库产物）。
