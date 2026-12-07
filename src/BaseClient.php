@@ -40,8 +40,18 @@ class BaseClient
 
     private int $clientCount = 1;
 
+    /**
+     * One-time unique salt per instance. Coroutine-context keys derived from it
+     * stay safe across instance lifecycles, unlike spl_object_hash whose value
+     * PHP may hand to a newly created instance after an older one is destroyed.
+     */
+    private string $instanceSalt;
+
+    private static int $instanceSequence = 0;
+
     public function __construct(private string $hostname, private array $options = [])
     {
+        $this->instanceSalt = (string) ++self::$instanceSequence;
         $this->clientCount = max(1, (int) ($this->options['client_count'] ?? 0));
     }
 
@@ -185,7 +195,14 @@ class BaseClient
 
     private function start(): GrpcClient
     {
-        $key = Context::getOrSet(self::class . '::id', fn () => array_rand($this->grpcClients));
+        // Routing state is instance-private: the context key is derived from a
+        // one-time per-instance salt (not spl_object_hash, whose value PHP may
+        // reuse for a recreated instance), so instances with different
+        // client_count — and recreated instances — never see each other's
+        // selected index. Within one coroutine the selection sticks so that
+        // send and recv land on the same connection.
+        $routeKey = sprintf('%s:route', $this->instanceSalt);
+        $key = Context::getOrSet($routeKey, fn () => array_rand($this->grpcClients));
         $client = $this->grpcClients[$key];
 
         // If the client is already running, return it directly.
@@ -215,9 +232,21 @@ class BaseClient
 
     private function init()
     {
+        // Hazard note (out of scope here, future Locker-timeout ticket): if the
+        // holder coroutine is hard-killed (Coroutine::kill), finally never runs,
+        // the Locker channel never closes and contenders stay parked in
+        // pop(-1) forever.
         $lockKey = sprintf('%s:init', spl_object_hash($this));
 
-        if (Locker::lock($lockKey)) {
+        while (! $this->initialized) {
+            if (! Locker::lock($lockKey)) {
+                // Lost the race: Locker parks contenders until the holder
+                // unlocks, so initialization has completed unless the holder
+                // failed first. Reuse the result if ready, otherwise loop to
+                // take over the lock — never proceed uninitialized.
+                continue;
+            }
+
             try {
                 if ($this->initialized) {
                     return;
