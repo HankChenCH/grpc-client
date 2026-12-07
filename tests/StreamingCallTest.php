@@ -184,6 +184,64 @@ class StreamingCallTest extends TestCase
         }
     }
 
+    public function testZeroLengthMessageIsDeliveredAsEmptyPayload()
+    {
+        // A 0-length LPM record is a complete (empty) message, not a stream end.
+        $frames = [
+            $this->frame($this->prefixOf(0)),
+            $this->frame('', pipeline: false),
+        ];
+        $call = $this->callOnClientReceiving($frames, 4 * 1024 * 1024);
+
+        [$reply, $status] = $call->recv();
+        $this->assertSame('', $reply);
+        $this->assertSame(0, $status);
+
+        [$reply, , $response] = $call->recv();
+        $this->assertNull($reply);
+        $this->assertFalse($response->pipeline);
+    }
+
+    public function testLengthPrefixSplitAcrossFramesIsMerged()
+    {
+        // The 5-byte prefix itself may straddle DATA frames: the framer must
+        // keep waiting until the prefix is whole before judging the length.
+        $payload = 'prefix-split-payload';
+        $record = $this->prefixed($payload);
+        $frames = [
+            $this->frame(substr($record, 0, 3)),
+            $this->frame(substr($record, 3)),
+            $this->frame('', pipeline: false),
+        ];
+        $call = $this->callOnClientReceiving($frames, 4 * 1024 * 1024);
+
+        [$reply, $status] = $call->recv();
+        $this->assertSame($payload, $reply);
+        $this->assertSame(0, $status);
+    }
+
+    public function testTerminalFrameCarryingCompleteMessageDeliversItThenDisconnects()
+    {
+        // A server writing the last DATA frame with END_STREAM yields one
+        // terminal chunk whose data holds a full record: that message is
+        // delivered, and the following recv() surfaces the existing
+        // disconnect error (pinned mixed-path semantics).
+        $payload = 'terminal-carried';
+        $frames = [$this->frame($this->prefixed($payload), pipeline: false)];
+        $call = $this->callOnClientReceiving($frames, 4 * 1024 * 1024);
+
+        [$reply, $status] = $call->recv();
+        $this->assertSame($payload, $reply);
+        $this->assertSame(0, $status);
+
+        try {
+            $call->recv();
+            $this->fail('recv() after the stream ended must raise the existing disconnect error');
+        } catch (GrpcClientException $exception) {
+            $this->assertSame(StatusCode::INTERNAL, $exception->getCode());
+        }
+    }
+
     public function testSendSideIsNotLimitedByMaxMessageLength()
     {
         // Sending keeps no size cap (spec: 上限默认 4MB 收、发送不限): a push
