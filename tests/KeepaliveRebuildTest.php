@@ -204,6 +204,63 @@ class KeepaliveRebuildTest extends TestCase
         $this->pollUntilOk($client, 10.0, 'the request after the second rebuild');
     }
 
+    public function testGoawayTooManyPingsDoublesKeepaliveIntervalForFollowingConnections()
+    {
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'timeout' => 0.5,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 10,
+            'keepalive_confirm_timeout' => 2,
+            'keepalive_rebuild_initial_backoff' => 0.2,
+            'keepalive_rebuild_max_backoff' => 0.5,
+            'keepalive_rebuild_jitter' => 0,
+        ]);
+
+        // The server answers the request and then sends
+        // GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings"), holding the connection
+        // open (no FIN): the client must identify the signal, declare death,
+        // rebuild, and probe future connections at a doubled interval
+        // (验收标准 6).
+        self::$server->sendGoawayTooManyPingsAfterNextResponse();
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+
+        $this->pollUntilOk($client, 10.0, 'the request after the goaway-triggered rebuild');
+        $this->assertSame(2, self::$server->connectionCount(), 'the goaway must have caused one rebuild');
+
+        $grpcClient = $client->_getGrpcClient();
+        $this->assertSame(20, $grpcClient->getKeepaliveInterval(), 'the interval must double after too_many_pings');
+
+        // Behavioral half-window check: the rebuilt connection stays silent
+        // past the UN-doubled interval mark (10s + recv-granularity margin).
+        // An implementation that did not double would have probed by now.
+        $bornAt = self::$server->acceptTimes()[1];
+        System::sleep(max(0.0, $bornAt + 11.5 - microtime(true)));
+        $this->assertSame(0, self::$server->pingCount(2), 'no probe may fire within the un-doubled interval on the rebuilt connection');
+        $this->assertSame(2, self::$server->connectionCount(), 'the rebuilt connection must stay alive');
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+    }
+
+    public function testKeepaliveIntervalOptionClampsThroughBaseClientEntry()
+    {
+        // 验收标准 4 的调用方入口形态：经 BaseClient options 配置的间隔在
+        // 初始化（首个请求装配连接）时被钳到下限。
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 5,
+        ]);
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+        $this->assertSame(10, $client->_getGrpcClient()->getKeepaliveInterval());
+    }
+
     protected function waitForAcceptCount(int $count, float $deadlineSeconds): void
     {
         $deadline = microtime(true) + $deadlineSeconds;

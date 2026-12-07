@@ -65,6 +65,9 @@ class Http2MockServer
      */
     private array $goawayAfterResponse = [];
 
+    /** whether the NEXT accepted connection gets the GOAWAY-after-response treatment */
+    private bool $goawayAfterResponseForNew = false;
+
     /** @var array<int, float> connection id => accept time */
     private array $acceptTimes = [];
 
@@ -136,12 +139,14 @@ class Http2MockServer
     }
 
     /**
-     * After the next served response on each existing connection, send
+     * After the next served response on each existing connection — and on
+     * the next connection to be accepted — send
      * GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings") and hold the connection
-     * open (no FIN). New connections are served normally.
+     * open (no FIN). Later connections are served normally.
      */
     public function sendGoawayTooManyPingsAfterNextResponse(): void
     {
+        $this->goawayAfterResponseForNew = true;
         foreach (array_keys($this->connections) as $id) {
             $this->goawayAfterResponse[$id] = true;
         }
@@ -181,6 +186,7 @@ class Http2MockServer
         $this->connections = [];
         $this->respondOnConnection = [];
         $this->goawayAfterResponse = [];
+        $this->goawayAfterResponseForNew = false;
     }
 
     public function stop(): void
@@ -208,6 +214,8 @@ class Http2MockServer
 
         $this->connections[$id] = $connection;
         $this->respondOnConnection[$id] = $this->serveNewConnections;
+        $this->goawayAfterResponse[$id] = $this->goawayAfterResponseForNew;
+        $this->goawayAfterResponseForNew = false;
 
         if (! $this->readPreface($connection)) {
             $this->forget($id);
