@@ -21,11 +21,14 @@ use Hyperf\Di\Container;
 use Hyperf\Grpc\Parser;
 use Hyperf\GrpcClient\BaseClient;
 use Hyperf\GrpcClient\Exception\GrpcClientException;
+use Hyperf\GrpcClient\GrpcClient;
 use HyperfTest\GrpcClient\Stub\HiClient;
 use Mockery;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine\Http\Server;
+use Swoole\Coroutine\System;
+use RuntimeException;
 use TypeError;
 
 /**
@@ -124,6 +127,78 @@ class BaseClientTest extends TestCase
         $p->wait(true);
     }
 
+    public function testDifferentClientCountInstancesDoNotPolluteEachOthersRouting()
+    {
+        $this->getContainer();
+
+        $p = new Parallel();
+        $taskCount = 8;
+        for ($i = 0; $i < $taskCount; ++$i) {
+            $p->add(function () {
+                $countThree = new HiClient('127.0.0.1:2222', ['client_count' => 3, 'retry_attempts' => 0]);
+                $countOne = new HiClient('127.0.0.1:2222', ['client_count' => 1, 'retry_attempts' => 0]);
+
+                // Interleave both instances: each must pick from its own client
+                // pool and complete a full unary round trip.
+                [$replyThree, $statusThree] = $countThree->sayHello()->wait();
+                $this->assertSame(0, $statusThree->code);
+                $this->assertInstanceOf(UserReply::class, $replyThree);
+
+                [$replyOne, $statusOne] = $countOne->sayHello()->wait();
+                $this->assertSame(0, $statusOne->code);
+                $this->assertInstanceOf(UserReply::class, $replyOne);
+
+                [$replyThreeAgain, $statusThreeAgain] = $countThree->sayHello()->wait();
+                $this->assertSame(0, $statusThreeAgain->code);
+                $this->assertInstanceOf(UserReply::class, $replyThreeAgain);
+
+                [$replyOneAgain, $statusOneAgain] = $countOne->sayHello()->wait();
+                $this->assertSame(0, $statusOneAgain->code);
+                $this->assertInstanceOf(UserReply::class, $replyOneAgain);
+
+                return true;
+            });
+        }
+        $p->wait(true);
+        $this->assertTrue(true); // No routing pollution exception occurred in any task
+    }
+
+    public function testConcurrentFirstInitializationRacersAllGetInitializedClient()
+    {
+        // First pool resolution fails transiently while yielding, so the init
+        // holder fails mid-initialization while contenders are parked on the
+        // init lock: every contender must wait and reuse (or take over), never
+        // silently proceed with an uninitialized (null) client group.
+        $this->getContainer(delayResolution: true);
+        $client = new HiClient('127.0.0.1:2222', ['retry_attempts' => 0]);
+
+        $p = new Parallel();
+        $racerCount = 8;
+        for ($i = 0; $i < $racerCount; ++$i) {
+            $p->add(function () use ($client) {
+                $attempts = 0;
+                while (true) {
+                    try {
+                        $grpcClient = $client->_getGrpcClient();
+                        break;
+                    } catch (RuntimeException $transient) {
+                        // Only the documented transient infrastructure failure
+                        // is retryable; anything else must propagate.
+                        if (++$attempts >= 3) {
+                            throw $transient;
+                        }
+                    }
+                }
+                $this->assertInstanceOf(GrpcClient::class, $grpcClient);
+                $this->assertTrue($grpcClient->isRunning());
+
+                return true;
+            });
+        }
+        $p->wait(true);
+        $this->assertTrue(true); // Every racer obtained an initialized, running client
+    }
+
     public function testGrpcClientWithBuggyServer()
     {
         $this->getContainer();
@@ -139,10 +214,25 @@ class BaseClientTest extends TestCase
         }
     }
 
-    protected function getContainer()
+    protected function getContainer(bool $delayResolution = false)
     {
         $container = Mockery::mock(Container::class);
-        $container->shouldReceive('get')->with(ChannelPool::class)->andReturn(new ChannelPool());
+        if ($delayResolution) {
+            // Yield on every resolution so concurrent first-time callers pile up
+            // on the init lock; the very first resolution then fails transiently
+            // while they are parked on it.
+            $attempts = 0;
+            $container->shouldReceive('get')->with(ChannelPool::class)->andReturnUsing(function () use (&$attempts) {
+                ++$attempts;
+                System::sleep(0.05);
+                if ($attempts === 1) {
+                    throw new RuntimeException('channel pool temporarily unavailable');
+                }
+                return new ChannelPool();
+            });
+        } else {
+            $container->shouldReceive('get')->with(ChannelPool::class)->andReturn(new ChannelPool());
+        }
         $container->shouldReceive('has')->andReturn(false);
         ApplicationContext::setContainer($container);
         return $container;

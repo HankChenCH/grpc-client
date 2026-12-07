@@ -185,7 +185,12 @@ class BaseClient
 
     private function start(): GrpcClient
     {
-        $key = Context::getOrSet(self::class . '::id', fn () => array_rand($this->grpcClients));
+        // Routing state is instance-private: the context key carries this
+        // instance's identity, so instances with different client_count never
+        // see each other's selected index. Within one coroutine the selection
+        // sticks so that send and recv land on the same connection.
+        $routeKey = sprintf('%s:route', spl_object_hash($this));
+        $key = Context::getOrSet($routeKey, fn () => array_rand($this->grpcClients));
         $client = $this->grpcClients[$key];
 
         // If the client is already running, return it directly.
@@ -217,7 +222,15 @@ class BaseClient
     {
         $lockKey = sprintf('%s:init', spl_object_hash($this));
 
-        if (Locker::lock($lockKey)) {
+        while (! $this->initialized) {
+            if (! Locker::lock($lockKey)) {
+                // Lost the race: Locker parks contenders until the holder
+                // unlocks, so initialization has completed unless the holder
+                // failed first. Reuse the result if ready, otherwise loop to
+                // take over the lock — never proceed uninitialized.
+                continue;
+            }
+
             try {
                 if ($this->initialized) {
                     return;
