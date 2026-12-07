@@ -101,12 +101,22 @@ class MessageDeframer
 
     /**
      * Decide the pending message's length as soon as its prefix is fully
-     * buffered; an announced length over the limit fails fast right here.
+     * buffered; a set compressed flag or an announced length over the limit
+     * fails fast right here.
      */
     private function armPendingLength(): void
     {
         if ($this->pendingLength !== null || strlen($this->buffer) < self::LENGTH_PREFIX_SIZE) {
             return;
+        }
+        $compressedFlag = ord($this->buffer[0]);
+        if ($compressedFlag !== 0) {
+            // gRPC wire spec: a non-zero compressed-flag without a negotiated
+            // message encoding MUST fail as INTERNAL (grpc-go / grpc-java alike).
+            throw new GrpcClientException(
+                sprintf('Received message with unsupported compressed flag %d', $compressedFlag),
+                StatusCode::INTERNAL
+            );
         }
         $length = unpack('N', substr($this->buffer, 1, 4))[1];
         if ($length > $this->maxMessageLength) {

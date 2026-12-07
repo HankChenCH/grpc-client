@@ -117,6 +117,27 @@ class StreamingCallTest extends TestCase
         }
     }
 
+    public function testCompressedFlagSetWithoutNegotiationFailsAsInternal()
+    {
+        // gRPC wire spec: a non-zero compressed-flag without a negotiated
+        // encoding MUST fail as INTERNAL — the flag byte must not silently
+        // become payload bytes (data corruption).
+        $payload = str_repeat('D', 128);
+        $frames = [
+            $this->frame(pack('CN', 1, strlen($payload)) . $payload),
+            false, // nothing more follows: the flag alone decides
+        ];
+        $call = $this->callOnClientReceiving($frames, 4 * 1024 * 1024);
+
+        try {
+            $call->recv(0.5);
+            $this->fail('a set compressed flag must fail as INTERNAL before deserialization');
+        } catch (GrpcClientException $exception) {
+            $this->assertSame(StatusCode::INTERNAL, $exception->getCode());
+            $this->assertStringContainsString('compressed flag', $exception->getMessage());
+        }
+    }
+
     public function testDefaultReceiveLimitIsExactlyFourMegabytes()
     {
         // At the default limit the message is delivered whole...
