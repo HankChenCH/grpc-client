@@ -65,6 +65,11 @@ class Http2MockServer
      */
     private array $goawayAfterResponse = [];
 
+    /**
+     * @var array<int, float> connection id => seconds to wait before answering
+     */
+    private array $delayOnConnection = [];
+
     /** whether the NEXT accepted connection gets the GOAWAY-after-response treatment */
     private bool $goawayAfterResponseForNew = false;
 
@@ -139,6 +144,19 @@ class Http2MockServer
     }
 
     /**
+     * Slow-server simulation: existing connections answer only after the
+     * given delay (connection stays healthy, frames keep flowing) — the
+     * client's requests hit their own receive timeout while the connection
+     * itself stays alive. Passing 0 restores immediate answers.
+     */
+    public function delayCurrentConnections(float $seconds): void
+    {
+        foreach (array_keys($this->connections) as $id) {
+            $this->delayOnConnection[$id] = $seconds;
+        }
+    }
+
+    /**
      * After the next served response on each existing connection — and on
      * the next connection to be accepted — send
      * GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings") and hold the connection
@@ -172,10 +190,25 @@ class Http2MockServer
 
     public function pingCount(?int $connectionId = null): int
     {
-        $times = $connectionId === null
+        return count($this->pingTimesOf($connectionId));
+    }
+
+    /**
+     * @return float[]
+     */
+    public function pingTimes(?int $connectionId = null): array
+    {
+        return $this->pingTimesOf($connectionId);
+    }
+
+    /**
+     * @return float[]
+     */
+    private function pingTimesOf(?int $connectionId): array
+    {
+        return $connectionId === null
             ? array_merge(...array_values($this->pingTimes ?: [[]]))
             : ($this->pingTimes[$connectionId] ?? []);
-        return count($times);
     }
 
     public function resetStats(): void
@@ -187,6 +220,7 @@ class Http2MockServer
         $this->respondOnConnection = [];
         $this->goawayAfterResponse = [];
         $this->goawayAfterResponseForNew = false;
+        $this->delayOnConnection = [];
     }
 
     public function stop(): void
@@ -251,6 +285,10 @@ class Http2MockServer
                     // without END_STREAM: answer as soon as DATA is seen.
                     $respondedStreams[$streamId] = true;
                     if ($this->respondOnConnection[$id] ?? false) {
+                        $delay = $this->delayOnConnection[$id] ?? 0;
+                        if ($delay > 0) {
+                            Coroutine::sleep($delay);
+                        }
                         $this->respond($connection, $streamId);
                         if ($this->goawayAfterResponse[$id] ?? false) {
                             $this->goawayAfterResponse[$id] = false;

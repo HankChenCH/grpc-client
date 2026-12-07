@@ -149,8 +149,9 @@ class StreamingCall
                     $this->streamId = 0;
                 }
             }
-            // disconnected or timed out
-            if ($recv === false) {
+            // disconnected, timed out, or terminated by a liveness-death
+            // teardown (the UNAVAILABLE notice)
+            if ($recv === false || $recv instanceof UnavailableNotice) {
                 throw $this->newException();
             }
             $chunk = $recv;
@@ -181,7 +182,11 @@ class StreamingCall
 
     private function newException(): GrpcClientException
     {
-        return new GrpcClientException('the remote server may have been disconnected or timed out', StatusCode::INTERNAL);
+        // spec 20261207-e8e3 实现决策 5: the disconnect exception keeps its
+        // type; the code moves INTERNAL → UNAVAILABLE so the death/rebuild
+        // paths carry the standard retryable signal (the round's single
+        // behavior change).
+        return new GrpcClientException('the remote server may have been disconnected or timed out', StatusCode::UNAVAILABLE);
     }
 
     private function deframer(): MessageDeframer

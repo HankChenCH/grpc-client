@@ -110,6 +110,15 @@ class GrpcClient
      */
     private bool $closed = false;
 
+    /**
+     * Death-to-rebuilt window (spec 20261207-e8e3 决策卡②): from the
+     * moment the connection is declared dead until the rebuild succeeds,
+     * new requests are rejected immediately with UNAVAILABLE instead of
+     * being queued behind the rebuild. Stays true when the rebuild loop is
+     * abandoned by close() — the client is gone for good in that lifecycle.
+     */
+    private bool $rebuilding = false;
+
     private ?Channel $waitYield = null;
 
     /**
@@ -173,6 +182,7 @@ class GrpcClient
         // (e.g. during a rebuild window of a previous lifecycle) no longer
         // applies.
         $this->closed = false;
+        $this->rebuilding = false;
 
         $this->mainCoroutineId = Coroutine::id();
 
@@ -211,6 +221,15 @@ class GrpcClient
     public function isStreamExist(int $streamId): bool
     {
         return isset($this->recvChannelMap[$streamId]);
+    }
+
+    /**
+     * Whether the connection is inside the death-to-rebuilt window (决策卡②):
+     * declared dead by the keepalive probe, its rebuild not finished yet.
+     */
+    public function isRebuilding(): bool
+    {
+        return $this->rebuilding;
     }
 
     public function isRunning(): bool
@@ -291,6 +310,13 @@ class GrpcClient
             if ($response === -1) {
                 unset($this->recvChannelMap[$streamId]);
                 return false;
+            }
+            if ($response instanceof UnavailableNotice) {
+                // The liveness-death teardown already released the channel;
+                // the notice itself is the terminal delivery (spec
+                // 20261207-e8e3 实现决策 5).
+                unset($this->recvChannelMap[$streamId]);
+                return $response;
             }
             // Unset recvChannelMap arfter recv
             if (($response === false && $channel->errCode === SWOOLE_CHANNEL_TIMEOUT) || ($response instanceof Response && ! $response->pipeline)) {
@@ -562,12 +588,16 @@ class GrpcClient
                         // Declare death: tear the socket down even when the
                         // peer vanished silently (connected flag may still
                         // read true), end in-flight streams with the
-                        // existing disconnect semantics, then rebuild.
+                        // UNAVAILABLE notice (实现决策 5), reject new
+                        // requests for the whole rebuild window (决策卡②),
+                        // then rebuild.
+                        $this->rebuilding = true;
                         $this->getHttpClient()->close();
-                        $this->clearRecvChannels();
+                        $this->clearRecvChannels(true);
                         if (! $this->rebuildConnection()) {
                             break;
                         }
+                        $this->rebuilding = false;
                         $lastActivityAt = microtime(true);
                         $pingSentAt = null;
                     }
@@ -615,20 +645,22 @@ class GrpcClient
     }
 
     /**
-     * Terminates every in-flight stream with the existing disconnect
-     * semantics (pending pops are negated with -1) and recycles the
-     * channels. Used by the close flows and by keepalive death teardown.
+     * Terminates every in-flight stream and recycles the channels. Close
+     * flows negate pending pops with -1 (the existing 'No response' /
+     * disconnect-exception semantics); the keepalive death teardown passes
+     * true so pending pops end with the UNAVAILABLE notice instead (spec
+     * 20261207-e8e3 实现决策 5).
      */
-    private function clearRecvChannels(): void
+    private function clearRecvChannels(bool $withUnavailableNotice = false): void
     {
         if (empty($this->recvChannelMap)) {
             return;
         }
         foreach ($this->recvChannelMap as $channel) {
-            // If this channel has pending pop, we should push 'false' to negate the pop.
+            // If this channel has pending pop, we should push a terminal to negate the pop.
             // Otherwise we should release it directly.
             while ($channel->stats()['consumer_num'] !== 0) {
-                $channel->push(-1);
+                $channel->push($withUnavailableNotice ? new UnavailableNotice() : -1);
             }
             $this->channelPool->release($channel);
         }
