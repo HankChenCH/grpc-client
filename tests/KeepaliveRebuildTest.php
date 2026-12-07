@@ -126,6 +126,37 @@ class KeepaliveRebuildTest extends TestCase
         $this->assertSame(1, self::$server->pingCount(), 'exactly one probe PING on the half-open connection expected');
     }
 
+    public function testKeepaliveSkipsPingWhileConnectionShowsReadActivity()
+    {
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'timeout' => 0.5,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 10,
+            'keepalive_confirm_timeout' => 2,
+        ]);
+
+        // Read activity at t≈0 ...
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+        System::sleep(5.5);
+        // ... and again at t≈5.5, refreshing the window before the interval
+        // elapses (验收标准 3: 窗口内有活动则间隔届满也不发 PING).
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+
+        // Cross the 10s mark measured from the FIRST activity: a probe
+        // anchored anywhere but the last read activity would have fired by
+        // now; the healthy connection must have seen zero PINGs.
+        System::sleep(5.9);
+        $this->assertSame(0, self::$server->pingCount(), 'no probe PING may be sent while activity keeps the window fresh');
+        $this->assertSame(1, self::$server->connectionCount(), 'the healthy connection must not be rebuilt');
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+    }
+
     /**
      * Waits until the callable reports success, polling to ride out the
      * rebuild window; failures inside the window are the documented
