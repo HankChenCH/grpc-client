@@ -34,6 +34,7 @@
         "phpunit/phpunit": "^11.0"
     },
     "suggest": {
+        "ext-swoole": "Required to run in the coroutine environment, Swoole >= 4.8.14 (swoole#5005 fixed the default HTTP/2 flow-control window; below it, unary responses larger than 64KB arrive blank).",
         "hyperf/load-balancer": "Use LoadBalancer for GrpcTransporter.(~3.2.0)"
     },
     "autoload": {
