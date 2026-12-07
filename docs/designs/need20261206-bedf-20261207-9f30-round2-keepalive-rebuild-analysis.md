@@ -1,8 +1,9 @@
 ---
 id: 20261207-9f30
 need: 20261206-bedf
-status: draft
+status: analyzed
 created: 2026-12-07
+analyzed: 2026-12-07
 ---
 # round 2 探活与自动重建系统分析
 
