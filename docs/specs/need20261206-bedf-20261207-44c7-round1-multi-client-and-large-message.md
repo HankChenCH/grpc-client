@@ -35,7 +35,7 @@ round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
 
 1. **FR-1 选路去共享化**：客户端选择状态（当前经类级共享的协程上下文键存放随机下标）改为实例级私有，实例间互不可见；并发初始化采用"竞争加锁、失败方等待后复用已完成初始化"的语义，任何路径不得返回未初始化或空客户端组。（依据：need 背景①代码定位）
 2. **FR-4 streaming 接收按消息边界合并**：streaming 调用接收层做跨帧累积，按 5 字节 LPM 前缀（Compressed-Flag 1B + Message-Length 4B big-endian）拆分消息边界，攒满一条完整消息才交付解析；DATA 帧边界与消息边界无关联是规范明文（报告 20261206-5f53 §RQ-2a）；形态对标 grpc-java MessageDeframer / grpc-go parser 的跨帧累积 + 长度前置解析（报告 20261206-5f53 §RQ-2b）。
-3. **FR-4 unary 路径不重复造轮子**：Swoole 非 pipeline recv 已在 C 层聚合全部 DATA 帧至 END_STREAM（报告 20261206-00ff §1），库内不改 unary 接收逻辑；以 composer 平台建议与文档声明 Swoole ≥4.8.14（含 #5005 默认窗口 65535；生产版本已经用户确认满足，need A-1）。
+3. **FR-4 unary 路径不重复造轮子**：Swoole 非 pipeline recv 已在 C 层聚合全部 DATA 帧至 END_STREAM（报告 20261206-00ff §1），库内不改 unary 接收逻辑；以 composer 平台建议与文档声明 Swoole ≥5.0.3（含 #5005 默认窗口 65535；版本下限经 2026-12-07 评审实证修正——v4.8.14 为幻影版本：git ref 与 release 均 404，PECL 4.8.x 止于 4.8.13 且 v4.8.13 经 compare API 验证不含 #5005；#5005 提交 2023-03-10，首个含修复发布版为 v5.0.3。原 need A-1 '生产版本满足 ≥4.8.14' 的确认口径需按 ≥5.0.3 重新核对，残余风险随验收报告提示用户）。
 4. **FR-4 超限预检 fail-fast**：接收方向在读满消息体之前校验 LPM 长度字段，超上限即返回 RESOURCE_EXHAUSTED 明确错误（对标 grpc-go/grpc-java/C-core 三家官方行为，报告 20261206-5f53 §RQ-2b）；上限默认对齐生态（收 4MB、发不限）且可配置。
 5. **FR-5 横切约束**：改动不改变 `BaseClient` 公开方法签名、构造参数与既有 options 键语义；新增能力只增配置项不改变默认行为（D1 改拍后探活默认关闭属 round 2，本轮不引入任何默认行为变化）。
 6. **测试基建运行化（运行预检发现的缺口处置，2026-12-07 无人值守留痕）**：既有套件在独立仓库形态不可运行——composer.json 无 require-dev（上游拆分组件不携带 dev 依赖，dev 集在上游 monorepo 根），mockery、hyperf/di、协程化 phpunit 包装器（hyperf/testing 的 co-phpunit）均缺；裸 phpunit 在非协程环境跑 `Coroutine::create` 即 fatal（实测复现）。FR-5"既有测试全绿"前提先行运行化：require-dev 补 phpunit ^11.0、mockery ^1.0、hyperf/di ~3.2.0、hyperf/testing ~3.2.0（对齐上游 monorepo 3.2 约束，实测 RequestTest 3/3、BaseClientTest 6/6 绿），由首票承载；集成级两文件的外部服务端（node/go）属运行预演环境供给，不进票。
@@ -50,7 +50,7 @@ round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
 
 - [FR-1 | 工单级] Given 同类两个客户端实例分别配置 `client_count=3` 与 `client_count=1` 且并发初始化，When 各自发起 unary 请求，Then 均成功收发，无越界或 null 异常，选路互不污染。
 - [FR-1 | 工单级] Given 多协程同时首次触发同一实例的初始化（锁竞争），When 各自调用获取客户端，Then 全部获得已初始化可用客户端，无空数组或 null。
-- [FR-4 | 工单级] Given 服务端响应 >100 条 repeated 字段（>64KB、跨多个 DATA 帧），When unary 调用（Swoole ≥4.8.14），Then 消息完整反序列化且非空白。
+- [FR-4 | 工单级] Given 服务端响应 >100 条 repeated 字段（>64KB、跨多个 DATA 帧），When unary 调用（Swoole ≥5.0.3），Then 消息完整反序列化且非空白。
 - [FR-4 | 工单级] Given streaming 响应单消息跨多个 DATA 帧，When 流式接收，Then 按 LPM 消息边界完整解析交付，无半截消息。
 - [FR-4 | 工单级] Given 客户端发送 >100 条 repeated 字段请求，When 服务端处理并回包，Then 请求侧完整送达、响应非空白。
 - [FR-4 | 工单级] Given 接收消息长度超上限（默认收 4MB），When 读到长度字段，Then 返回 RESOURCE_EXHAUSTED 明确错误，不空白、不挂起、不读满消息体。
@@ -72,4 +72,5 @@ round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
 - 输入：need 20261206-bedf（confirmed）；调研报告 20261206-00ff（根因）、20261206-5f53（协议与官方实现参照）；实现决策 1–4 均注明报告依据。
 - 无同类既有 spec 可校准粒度，本 spec 为该 need 首张。
 - 分轮范围经用户确认（2026-12-07「开round1」，靶心 FR-1+FR-4）。
+- **版本下限修正留痕（2026-12-07，无人值守 spec 修订，e8fa 评审触发）**：决策 3 与场景 3 原文 'Swoole ≥4.8.14' 为幻影版本（上游无此发布）。候选：①按证据修正为 ≥5.0.3（选用——GitHub tag/ref 404 + PECL 4.8.x 止于 4.8.13 + compare API 定位 #5005 首个发布版，三源一致）；②维持幻影版本号（落选——运行要求指向不可安装版本，正确性错误）；③停机问人（落选——无人值守纪律，证据可机械复核）。用户生产版本满足性按新下限在验收/fulfilled 门重新提示核对。
 - **缺口处置留痕（2026-12-07，无人值守 spec 修订）**：运行预检发现测试套件不可运行（require-dev 缺失 + 裸 phpunit 非协程 fatal + 集成两文件依赖外部服务端）。候选：①按 dev-spec 修订纪律补实现决策 6 并新开首票 55af（选用——保持 spec/票追溯链完整）；②编排侧私装依赖不改 composer.json（落选——vendor 与清单不一致、票 worktree 不可复制）；③停机问人（落选——无人值守纪律，缺口证据充分、上游 monorepo 提供权威约束）。集成级外部服务端由运行预演环境供给（docker 网络内 node/go 容器 + socat 转发，非仓库产物）。
