@@ -232,6 +232,10 @@ class BaseClient
 
     private function init()
     {
+        // Hazard note (out of scope here, future Locker-timeout ticket): if the
+        // holder coroutine is hard-killed (Coroutine::kill), finally never runs,
+        // the Locker channel never closes and contenders stay parked in
+        // pop(-1) forever.
         $lockKey = sprintf('%s:init', spl_object_hash($this));
 
         while (! $this->initialized) {

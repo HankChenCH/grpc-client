@@ -228,6 +228,30 @@ class BaseClientTest extends TestCase
         $this->assertTrue(true); // Every racer obtained an initialized, running client
     }
 
+    public function testPureConcurrentFirstInitializationRacersAllGetRunningClient()
+    {
+        // Control case for spec FR-1 scenario 2 literal wording: pure success
+        // race, no failure injection — every racer must end up with a running
+        // client. (The failure-revealing variant lives in
+        // testConcurrentFirstInitializationRacersAllGetInitializedClient.)
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:2222', ['retry_attempts' => 0]);
+
+        $p = new Parallel();
+        $racerCount = 8;
+        for ($i = 0; $i < $racerCount; ++$i) {
+            $p->add(function () use ($client) {
+                $grpcClient = $client->_getGrpcClient();
+                $this->assertInstanceOf(GrpcClient::class, $grpcClient);
+                $this->assertTrue($grpcClient->isRunning());
+
+                return true;
+            });
+        }
+        $p->wait(true);
+        $this->assertTrue(true); // Every racer obtained a running client
+    }
+
     public function testGrpcClientWithBuggyServer()
     {
         $this->getContainer();
