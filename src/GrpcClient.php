@@ -32,6 +32,13 @@ class GrpcClient
      */
     public const MIN_KEEPALIVE_INTERVAL = 10;
 
+    /**
+     * Swoole reports a plain recv() timeout as errno 110 (ETIMEDOUT) — the
+     * only recv-failure form that means "no data yet" rather than "the
+     * connection is gone".
+     */
+    private const RECV_TIMEOUT_ERRNO = 110;
+
     private string $host;
 
     private int $port;
@@ -506,7 +513,7 @@ class GrpcClient
                         // interval for this and all following connections.
                         $this->keepaliveInterval *= 2;
                         $dead = true;
-                    } elseif ($this->getErrCode() !== 110) {
+                    } elseif ($this->getErrCode() !== self::RECV_TIMEOUT_ERRNO) {
                         // recv() failed without a timeout: the socket-level
                         // close surfaced (FIN/RST/EOF/GOAWAY with another
                         // code). A hard death needs no window — and treating
