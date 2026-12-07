@@ -18,7 +18,7 @@ approved: 2026-12-07
 ## 方案
 
 1. 客户端实例选路状态改为实例私有：任何 `client_count` 组合、任何并发时序下，每个实例只使用自己的连接组；初始化竞争失败方等待复用结果而非静默空手返回。
-2. 大消息双向完整传输：streaming 接收按 gRPC 消息边界（Length-Prefixed-Message）跨帧累积解析；unary 依赖 Swoole ≥4.8.14（含 swoole#5005 默认窗口修复，用户已确认生产版本满足）并做版本要求声明；消息超上限时返回明确 RESOURCE_EXHAUSTED 错误而非空白。
+2. 大消息双向完整传输：streaming 接收按 gRPC 消息边界（Length-Prefixed-Message）跨帧累积解析；unary 依赖 Swoole ≥5.0.3（首个含 swoole#5005 发布版；原表述 4.8.14 为幻影版本，修正见备注留痕；用户生产版本满足性按新下限重新核对）并做版本要求声明；消息超上限时返回明确 RESOURCE_EXHAUSTED 错误而非空白。
 3. 以上全部改动保持公开 API 向后兼容（need FR-5）。
 
 round 2 范围（探活与自动重建，need FR-2/FR-3/FR-6）不在本轮。
