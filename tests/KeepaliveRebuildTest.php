@@ -95,6 +95,37 @@ class KeepaliveRebuildTest extends TestCase
         $this->assertTrue($grpcClient->isConnected(), 'the half-open connection must not be torn down');
     }
 
+    public function testKeepaliveDetectsSilentHalfOpenAndRebuildsSoNewRequestSucceeds()
+    {
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'timeout' => 0.5,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 10,
+            'keepalive_confirm_timeout' => 2,
+            'keepalive_rebuild_initial_backoff' => 0.2,
+            'keepalive_rebuild_max_backoff' => 0.5,
+            'keepalive_rebuild_jitter' => 0,
+        ]);
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+        $this->assertInstanceOf(UserReply::class, $reply);
+
+        // Half-open: the accepted connection goes silent (no response, no
+        // RST/FIN); new connections land on a healthy server, modeling the
+        // recovered backend the rebuild must find.
+        self::$server->silenceCurrentConnections();
+
+        // 验收标准 2: 间隔+确认窗口届满判死并自动重建，重建后新请求成功，
+        // 调用方零补偿代码（轮询只为穿越重建窗口，窗口内失败即既有 fail-fast）。
+        $this->pollUntilOk($client, 20.0, 'the request after automatic rebuild');
+
+        $this->assertSame(2, self::$server->connectionCount(), 'exactly one rebuild connection expected');
+        $this->assertSame(1, self::$server->pingCount(), 'exactly one probe PING on the half-open connection expected');
+    }
+
     /**
      * Waits until the callable reports success, polling to ride out the
      * rebuild window; failures inside the window are the documented

@@ -178,18 +178,7 @@ class GrpcClient
             $this->getHttpClient()->close();
         }
 
-        // Clear the receive channel map
-        if (! empty($this->recvChannelMap)) {
-            foreach ($this->recvChannelMap as $channel) {
-                // If this channel has pending pop, we should push 'false' to negate the pop.
-                // Otherwise we should release it directly.
-                while ($channel->stats()['consumer_num'] !== 0) {
-                    $channel->push(-1);
-                }
-                $this->channelPool->release($channel);
-            }
-            $this->recvChannelMap = [];
-        }
+        $this->clearRecvChannels();
         return $shouldKill;
     }
 
@@ -470,10 +459,18 @@ class GrpcClient
         // Receive wait
         Coroutine::create(function () {
             $this->recvCoroutineId = Coroutine::id();
+            // Keepalive liveness state, hosted by this receive pad loop
+            // (spec 20261207-e8e3 实现决策 1: no dedicated probe coroutine).
+            $lastActivityAt = microtime(true);
+            $pingSentAt = null;
             // Start the receive loop
             while (true) {
                 $response = $this->getHttpClient()->recv();
                 if ($response !== false) {
+                    // Any frame arriving is read activity — the only
+                    // liveness evidence visible to PHP.
+                    $lastActivityAt = microtime(true);
+                    $pingSentAt = null;
                     $streamId = $response->streamId;
                     if (! $this->isStreamExist($streamId)) {
                         continue;
@@ -490,13 +487,58 @@ class GrpcClient
                     if ($this->waitStatus === Status::WAIT_CLOSE && empty($this->recvChannelMap)) {
                         break;
                     }
-                } else {
+                } elseif (! $this->keepaliveEnabled || $this->waitStatus !== Status::WAIT_PENDDING) {
                     if ($this->ping()) {
                         continue;
                     }
                     // If no response, then close all the connection.
                     if ($this->closeRecv()) {
                         break;
+                    }
+                } else {
+                    // Keepalive window (实现决策 1/3): liveness = read
+                    // activity within the confirmation window after a probe
+                    // PING — the PONG ack itself is invisible to PHP.
+                    $now = microtime(true);
+                    $dead = false;
+                    if ($this->isTooManyPingsGoaway()) {
+                        // too_many_pings self-protection: double the probe
+                        // interval for this and all following connections.
+                        $this->keepaliveInterval *= 2;
+                        $dead = true;
+                    } elseif ($this->getErrCode() === 104) {
+                        // The socket close surfaced on recv (FIN observed).
+                        $dead = true;
+                    } elseif ($pingSentAt !== null) {
+                        if ($now - $pingSentAt >= $this->keepaliveConfirmTimeout) {
+                            // No read activity within the confirmation
+                            // window: the connection is declared dead.
+                            $dead = true;
+                        }
+                    } elseif ($now - $lastActivityAt >= $this->keepaliveInterval
+                        && (! empty($this->recvChannelMap) || $this->keepalivePermitWithoutStream)) {
+                        // Silent for a full interval with streams to protect:
+                        // probe. ping() is fire-and-forget, but its failure
+                        // still exposes a hard-broken socket (an RST stays
+                        // invisible to recv).
+                        if (! $this->ping()) {
+                            $dead = true;
+                        } else {
+                            $pingSentAt = $now;
+                        }
+                    }
+                    if ($dead) {
+                        // Declare death: tear the socket down even when the
+                        // peer vanished silently (connected flag may still
+                        // read true), end in-flight streams with the
+                        // existing disconnect semantics, then rebuild.
+                        $this->getHttpClient()->close();
+                        $this->clearRecvChannels();
+                        if (! $this->rebuildConnection()) {
+                            break;
+                        }
+                        $lastActivityAt = microtime(true);
+                        $pingSentAt = null;
                     }
                 }
             }
@@ -541,10 +583,99 @@ class GrpcClient
         });
     }
 
-    private function buildHttp2Client(): SwooleHttp2Client
+    /**
+     * Terminates every in-flight stream with the existing disconnect
+     * semantics (pending pops are negated with -1) and recycles the
+     * channels. Used by the close flows and by keepalive death teardown.
+     */
+    private function clearRecvChannels(): void
+    {
+        if (empty($this->recvChannelMap)) {
+            return;
+        }
+        foreach ($this->recvChannelMap as $channel) {
+            // If this channel has pending pop, we should push 'false' to negate the pop.
+            // Otherwise we should release it directly.
+            while ($channel->stats()['consumer_num'] !== 0) {
+                $channel->push(-1);
+            }
+            $this->channelPool->release($channel);
+        }
+        $this->recvChannelMap = [];
+    }
+
+    /**
+     * Whether the failed recv() was caused by a GOAWAY frame carrying the
+     * too_many_pings signal: Swoole surfaces it as the HTTP/2 error code
+     * ENHANCE_YOUR_CALM with the server's debug data as message (and marks
+     * the client disconnected).
+     */
+    private function isTooManyPingsGoaway(): bool
+    {
+        if (! $this->httpClient instanceof SwooleHttp2Client) {
+            return false;
+        }
+        return $this->httpClient->errCode === SWOOLE_HTTP2_ERROR_ENHANCE_YOUR_CALM
+            && str_contains($this->httpClient->errMsg, 'too_many_pings');
+    }
+
+    /**
+     * Reconnects with the official backoff model (实现决策 2): each attempt
+     * is preceded by a wait that grows from the initial backoff by the
+     * multiplier, capped at the maximum, randomized by the jitter; the
+     * attempt itself is bounded by the rebuild connect timeout. The failure
+     * counter is local to one death episode, so a successful rebuild makes
+     * the next one start at the initial backoff again. Returns false when a
+     * close was requested meanwhile — the caller must abandon the loop.
+     */
+    private function rebuildConnection(): bool
+    {
+        for ($attempt = 1; $this->waitStatus === Status::WAIT_PENDDING; ++$attempt) {
+            $this->sleepInterruptibly($this->rebuildDelay($attempt));
+            if ($this->waitStatus !== Status::WAIT_PENDDING) {
+                return false;
+            }
+            $httpClient = $this->buildHttp2Client($this->rebuildConnectTimeout);
+            if ($httpClient->connect()) {
+                $this->httpClient = $httpClient;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Wait before the given 1-based rebuild attempt: initial ×
+     * multiplier^(n-1), capped at the max, randomized within ±jitter.
+     */
+    private function rebuildDelay(int $attempt): float
+    {
+        $delay = min($this->rebuildInitialBackoff * ($this->rebuildMultiplier ** ($attempt - 1)), $this->rebuildMaxBackoff);
+        return $delay * (1 + $this->rebuildJitter * (mt_rand() / mt_getrandmax() * 2 - 1));
+    }
+
+    /**
+     * Sleeps in slices so a close requested mid-backoff is noticed within
+     * half a second instead of after the full (possibly minutes-long) wait.
+     */
+    private function sleepInterruptibly(float $seconds): void
+    {
+        $deadline = microtime(true) + $seconds;
+        while ($this->waitStatus === Status::WAIT_PENDDING && ($remaining = $deadline - microtime(true)) > 0) {
+            Coroutine::sleep(min(0.5, $remaining));
+        }
+    }
+
+    private function buildHttp2Client(?float $connectTimeout = null): SwooleHttp2Client
     {
         $httpClient = new SwooleHttp2Client($this->host, $this->port, $this->ssl);
-        $httpClient->set($this->options);
+        if ($connectTimeout === null) {
+            $httpClient->set($this->options);
+            return $httpClient;
+        }
+        // Rebuild attempts are bounded by their own connect timeout; a
+        // caller-provided connect_timeout key keeps precedence.
+        $httpClient->set(['connect_timeout' => $connectTimeout] + $this->options);
         return $httpClient;
     }
 }
