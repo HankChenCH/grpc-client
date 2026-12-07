@@ -26,6 +26,12 @@ class GrpcClient
 {
     public const GRPC_DEFAULT_TIMEOUT = 3.0;
 
+    /**
+     * Probe interval floor in seconds (spec 20261207-e8e3 实现决策 2:
+     * 探活间隔下限钳 10s). Values below it are clamped at set() time.
+     */
+    public const MIN_KEEPALIVE_INTERVAL = 10;
+
     private string $host;
 
     private int $port;
@@ -37,6 +43,37 @@ class GrpcClient
     private bool $sendYield = false;
 
     private bool $ssl = false;
+
+    /**
+     * Keepalive liveness configuration (spec 20261207-e8e3 实现决策 1/2):
+     * off by default — unset options leave the connection behavior
+     * untouched. Liveness = no read activity within the confirmation
+     * window after a PING (Swoole ping() is fire-and-forget and the PONG
+     * ack is invisible to PHP, so read activity is the only evidence).
+     */
+    private bool $keepaliveEnabled = false;
+
+    private float $keepaliveInterval = 30.0;
+
+    private float $keepaliveConfirmTimeout = 20.0;
+
+    private bool $keepalivePermitWithoutStream = false;
+
+    /**
+     * Rebuild policy (official backoff model, 报告 20261206-5f53 §RQ-2c):
+     * waits grow from the initial backoff by the multiplier, capped at the
+     * maximum, each randomized by the jitter ratio; a connection attempt
+     * itself is bounded by its own connect timeout.
+     */
+    private float $rebuildInitialBackoff = 1.0;
+
+    private float $rebuildMultiplier = 1.6;
+
+    private float $rebuildMaxBackoff = 120.0;
+
+    private float $rebuildJitter = 0.2;
+
+    private float $rebuildConnectTimeout = 20.0;
 
     /**
      * The main coroutine id of the client.
@@ -101,6 +138,7 @@ class GrpcClient
         $this->timeout = &$this->options['timeout'];
         $this->sendYield = &$this->options['send_yield'];
         $this->ssl = $this->options['ssl'] || $this->options['ssl_host_name'];
+        $this->loadKeepaliveOptions();
     }
 
     public function start(): bool
@@ -272,6 +310,122 @@ class GrpcClient
     public function getMaxMessageLength(): int
     {
         return $this->options['max_message_length'];
+    }
+
+    public function isKeepaliveEnabled(): bool
+    {
+        return $this->keepaliveEnabled;
+    }
+
+    /**
+     * Effective probe interval in seconds. Starts at the configured (floored)
+     * value and doubles each time a GOAWAY(too_many_pings) is received, so
+     * the library's own probing never re-triggers the server's protection.
+     */
+    public function getKeepaliveInterval(): int
+    {
+        return (int) ceil($this->keepaliveInterval);
+    }
+
+    public function getKeepaliveConfirmTimeout(): int
+    {
+        return (int) ceil($this->keepaliveConfirmTimeout);
+    }
+
+    public function getKeepalivePermitWithoutStream(): bool
+    {
+        return $this->keepalivePermitWithoutStream;
+    }
+
+    public function getRebuildInitialBackoff(): float
+    {
+        return $this->rebuildInitialBackoff;
+    }
+
+    public function getRebuildMultiplier(): float
+    {
+        return $this->rebuildMultiplier;
+    }
+
+    public function getRebuildMaxBackoff(): float
+    {
+        return $this->rebuildMaxBackoff;
+    }
+
+    public function getRebuildJitter(): float
+    {
+        return $this->rebuildJitter;
+    }
+
+    public function getRebuildConnectTimeout(): float
+    {
+        return $this->rebuildConnectTimeout;
+    }
+
+    /**
+     * Parses the keepalive options into instance state. Only additions:
+     * unknown keys keep flowing through to the underlying client untouched,
+     * and an unset option keeps its default (keepalive off = zero behavior
+     * change). Malformed values fail loudly here — a bad number must never
+     * silently poison the background probe/rebuild loops.
+     */
+    private function loadKeepaliveOptions(): void
+    {
+        $this->keepaliveEnabled = (bool) ($this->options['keepalive_enabled'] ?? false);
+        $this->keepaliveInterval = $this->requirePositiveNumber('keepalive_interval', 30.0);
+        if ($this->keepaliveInterval < self::MIN_KEEPALIVE_INTERVAL) {
+            $this->keepaliveInterval = self::MIN_KEEPALIVE_INTERVAL;
+        }
+        $this->keepaliveConfirmTimeout = $this->requirePositiveNumber('keepalive_confirm_timeout', 20.0);
+        $this->keepalivePermitWithoutStream = (bool) ($this->options['keepalive_permit_without_stream'] ?? false);
+        $this->rebuildInitialBackoff = $this->requirePositiveNumber('keepalive_rebuild_initial_backoff', 1.0);
+        $this->rebuildMultiplier = $this->requirePositiveNumber('keepalive_rebuild_multiplier', 1.6);
+        if ($this->rebuildMultiplier < 1.0) {
+            throw new InvalidArgumentException(sprintf(
+                'Option keepalive_rebuild_multiplier must be at least 1.0, got %s',
+                var_export($this->options['keepalive_rebuild_multiplier'], true)
+            ));
+        }
+        $this->rebuildMaxBackoff = $this->requirePositiveNumber('keepalive_rebuild_max_backoff', 120.0);
+        $jitter = $this->options['keepalive_rebuild_jitter'] ?? 0.2;
+        if (! is_int($jitter) && ! is_float($jitter)) {
+            throw new InvalidArgumentException(sprintf(
+                'Option keepalive_rebuild_jitter must be a number, got %s',
+                var_export($jitter, true)
+            ));
+        }
+        if ($jitter < 0 || $jitter > 1) {
+            throw new InvalidArgumentException(sprintf(
+                'Option keepalive_rebuild_jitter must be between 0 and 1, got %s',
+                var_export($jitter, true)
+            ));
+        }
+        $this->rebuildJitter = (float) $jitter;
+        $this->rebuildConnectTimeout = $this->requirePositiveNumber('keepalive_rebuild_connect_timeout', 20.0);
+    }
+
+    /**
+     * Reads a positive numeric option (seconds / ratio), failing with the
+     * option name and offending value in the message.
+     */
+    private function requirePositiveNumber(string $option, float $default): float
+    {
+        $value = $this->options[$option] ?? $default;
+        if (! is_int($value) && ! is_float($value)) {
+            throw new InvalidArgumentException(sprintf(
+                'Option %s must be a number, got %s',
+                $option,
+                var_export($value, true)
+            ));
+        }
+        if ($value <= 0) {
+            throw new InvalidArgumentException(sprintf(
+                'Option %s must be a positive number, got %s',
+                $option,
+                var_export($value, true)
+            ));
+        }
+        return (float) $value;
     }
 
     public function ping(): bool
