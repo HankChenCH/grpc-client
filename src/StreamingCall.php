@@ -16,6 +16,7 @@ use Hyperf\Grpc\Parser;
 use Hyperf\Grpc\StatusCode;
 use Hyperf\GrpcClient\Exception\GrpcClientException;
 use RuntimeException;
+use Swoole\Http2\Response as Http2Response;
 
 class StreamingCall
 {
@@ -43,6 +44,12 @@ class StreamingCall
      * @var array
      */
     protected $metadata;
+
+    /**
+     * Reassembles length-prefixed messages from DATA chunks; created lazily
+     * so the client's configured receive limit is read on first recv.
+     */
+    private ?MessageDeframer $deframer = null;
 
     public function setClient(GrpcClient $client): self
     {
@@ -117,26 +124,47 @@ class StreamingCall
 
     public function recv(float $timeout = -1.0)
     {
-        if ($this->getStreamId() <= 0) {
-            $recv = false;
-        } else {
-            $recv = $this->client->recv($this->getStreamId(), $timeout);
-            if (! $this->client->isStreamExist($this->getStreamId())) {
-                // stream lost, we need re-push
+        $chunk = null;
+        while (true) {
+            // Deliver buffered messages first, and only once fully reassembled:
+            // DATA frame boundaries carry no relation to message boundaries.
+            $message = $this->deframer()->nextMessage();
+            if ($message !== null) {
+                // The chunk that completed the message carries its headers and
+                // status; its data becomes the whole length-prefixed record.
+                // A message buffered whole by an earlier chunk (servers may
+                // coalesce records into one frame) has no completing chunk in
+                // this call, so a synthesized empty response carries it.
+                $chunk ??= new Http2Response();
+                $chunk->data = $message;
+                return Parser::parseResponse($chunk, $this->deserialize);
+            }
+
+            if ($this->getStreamId() <= 0) {
+                $recv = false;
+            } else {
+                $recv = $this->client->recv($this->getStreamId(), $timeout);
+                if (! $this->client->isStreamExist($this->getStreamId())) {
+                    // stream lost, we need re-push
+                    $this->streamId = 0;
+                }
+            }
+            // disconnected or timed out
+            if ($recv === false) {
+                throw $this->newException();
+            }
+            $chunk = $recv;
+            $this->deframer()->push($recv->data ?? '');
+            // server ended the stream
+            if ($recv->pipeline === false) {
                 $this->streamId = 0;
+                if ($this->deframer()->isBufferEmpty()) {
+                    return [null, 0, $recv];
+                }
+                // A non-empty tail loops back: messages it completes are
+                // delivered, a half-parsed tail can only fail on the next pop.
             }
         }
-        // disconnected or timed out
-        if ($recv === false) {
-            throw $this->newException();
-        }
-        // server ended the stream
-        if ($recv->pipeline === false) {
-            $this->streamId = 0;
-            return [null, 0, $recv];
-        }
-
-        return Parser::parseResponse($recv, $this->deserialize);
     }
 
     public function end(): void
@@ -154,5 +182,10 @@ class StreamingCall
     private function newException(): GrpcClientException
     {
         return new GrpcClientException('the remote server may have been disconnected or timed out', StatusCode::INTERNAL);
+    }
+
+    private function deframer(): MessageDeframer
+    {
+        return $this->deframer ??= new MessageDeframer($this->client->getMaxMessageLength());
     }
 }

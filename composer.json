@@ -27,7 +27,14 @@
         "hyperf/grpc": "~3.2.0",
         "jean85/pretty-package-versions": "^1.2 || ^2.0"
     },
+    "require-dev": {
+        "hyperf/di": "~3.2.0",
+        "hyperf/testing": "~3.2.0",
+        "mockery/mockery": "^1.0",
+        "phpunit/phpunit": "^11.0"
+    },
     "suggest": {
+        "ext-swoole": "Required to run in the coroutine environment, Swoole >= 5.0.3 (first release carrying swoole#5005, which fixed the default HTTP/2 flow-control window; below it, unary responses larger than 64KB arrive blank).",
         "hyperf/load-balancer": "Use LoadBalancer for GrpcTransporter.(~3.2.0)"
     },
     "autoload": {
