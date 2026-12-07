@@ -163,6 +163,35 @@ class BaseClientTest extends TestCase
         $this->assertTrue(true); // No routing pollution exception occurred in any task
     }
 
+    public function testRecreatedInstanceDoesNotInheritDestroyedInstanceRouting()
+    {
+        $this->getContainer();
+
+        $p = new Parallel();
+        $taskCount = 8;
+        for ($i = 0; $i < $taskCount; ++$i) {
+            $p->add(function () {
+                $countThree = new HiClient('127.0.0.1:2222', ['client_count' => 3, 'retry_attempts' => 0]);
+                [$replyThree, $statusThree] = $countThree->sayHello()->wait();
+                $this->assertSame(0, $statusThree->code);
+                $this->assertInstanceOf(UserReply::class, $replyThree);
+                unset($countThree);
+
+                // Same coroutine, recreated instance: PHP may hand the new
+                // object the destroyed one's spl_object_hash, so it must not
+                // inherit the destroyed instance's routing index.
+                $countOne = new HiClient('127.0.0.1:2222', ['client_count' => 1, 'retry_attempts' => 0]);
+                [$replyOne, $statusOne] = $countOne->sayHello()->wait();
+                $this->assertSame(0, $statusOne->code);
+                $this->assertInstanceOf(UserReply::class, $replyOne);
+
+                return true;
+            });
+        }
+        $p->wait(true);
+        $this->assertTrue(true); // Recreated instances routed on their own pool
+    }
+
     public function testConcurrentFirstInitializationRacersAllGetInitializedClient()
     {
         // First pool resolution fails transiently while yielding, so the init

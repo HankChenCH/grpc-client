@@ -40,8 +40,18 @@ class BaseClient
 
     private int $clientCount = 1;
 
+    /**
+     * One-time unique salt per instance. Coroutine-context keys derived from it
+     * stay safe across instance lifecycles, unlike spl_object_hash whose value
+     * PHP may hand to a newly created instance after an older one is destroyed.
+     */
+    private string $instanceSalt;
+
+    private static int $instanceSequence = 0;
+
     public function __construct(private string $hostname, private array $options = [])
     {
+        $this->instanceSalt = (string) ++self::$instanceSequence;
         $this->clientCount = max(1, (int) ($this->options['client_count'] ?? 0));
     }
 
@@ -185,11 +195,13 @@ class BaseClient
 
     private function start(): GrpcClient
     {
-        // Routing state is instance-private: the context key carries this
-        // instance's identity, so instances with different client_count never
-        // see each other's selected index. Within one coroutine the selection
-        // sticks so that send and recv land on the same connection.
-        $routeKey = sprintf('%s:route', spl_object_hash($this));
+        // Routing state is instance-private: the context key is derived from a
+        // one-time per-instance salt (not spl_object_hash, whose value PHP may
+        // reuse for a recreated instance), so instances with different
+        // client_count — and recreated instances — never see each other's
+        // selected index. Within one coroutine the selection sticks so that
+        // send and recv land on the same connection.
+        $routeKey = sprintf('%s:route', $this->instanceSalt);
         $key = Context::getOrSet($routeKey, fn () => array_rand($this->grpcClients));
         $client = $this->grpcClients[$key];
 
