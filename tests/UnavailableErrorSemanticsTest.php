@@ -18,6 +18,7 @@ use Hyperf\Context\ApplicationContext;
 use Hyperf\Coroutine\Channel\Pool as ChannelPool;
 use Hyperf\Coroutine\Coroutine;
 use Hyperf\Di\Container;
+use Hyperf\Grpc\Parser;
 use Hyperf\Grpc\StatusCode;
 use Hyperf\GrpcClient\BaseClient;
 use Hyperf\GrpcClient\Exception\GrpcClientException;
@@ -228,6 +229,45 @@ class UnavailableErrorSemanticsTest extends TestCase
         // The rebuild lands once the server recovers: new requests flow again.
         self::$server->serveAll();
         $this->pollUntilOk($client, 10.0, 'the request after the recovered server');
+    }
+
+    /**
+     * 验收标准 4（FR-5 兼容守护）: a receive timeout on a HEALTHY but slow
+     * connection keeps the existing 'No response' semantics — the new
+     * UNAVAILABLE paths must not leak into ordinary timeouts, and the
+     * healthy connection must see neither a probe nor a rebuild.
+     */
+    public function testSlowButHealthyConnectionKeepsNoResponseSemantics()
+    {
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'timeout' => 1.0,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 10,
+            'keepalive_confirm_timeout' => 2,
+        ]);
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+
+        // The server turns slow (3s per answer) — healthy, just slow.
+        self::$server->delayCurrentConnections(3.0);
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(Parser::GRPC_ERROR_NO_RESPONSE, $status->code, 'an ordinary receive timeout must keep the No response code, got ' . $status->code);
+        $this->assertSame('No response', $status->details);
+        $this->assertNull($reply);
+
+        // The connection stays healthy: after the slow answer drains, the
+        // next request succeeds on the same connection with no probe and no
+        // rebuild (间隔未届满：无探活).
+        self::$server->delayCurrentConnections(0.0);
+        System::sleep(2.5);
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+        $this->assertInstanceOf(UserReply::class, $reply);
+        $this->assertSame(1, self::$server->connectionCount(), 'the healthy connection must not be rebuilt');
+        $this->assertSame(0, self::$server->pingCount(), 'a healthy connection below the interval must not be probed');
     }
 
     protected function waitForProbePing(float $deadlineSeconds): void
