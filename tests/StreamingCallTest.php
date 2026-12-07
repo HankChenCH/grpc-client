@@ -70,6 +70,32 @@ class StreamingCallTest extends TestCase
         $this->assertFalse($response->pipeline);
     }
 
+    public function testTwoMessagesCoalescedIntoOneFrameAreDeliveredOnSuccessiveRecvs()
+    {
+        // grpc-go style servers may coalesce several complete LPM records into
+        // a single DATA chunk: the second message is already buffered when the
+        // first recv() returns, and the next recv() must deliver it — not
+        // crash on a missing completing chunk.
+        $first = 'coalesced-first';
+        $second = 'coalesced-second';
+        $frames = [
+            $this->frame($this->prefixed($first) . $this->prefixed($second)),
+            $this->frame('', pipeline: false),
+        ];
+        $call = $this->callOnClientReceiving($frames, 4 * 1024 * 1024);
+
+        [$reply] = $call->recv();
+        $this->assertSame($first, $reply);
+
+        [$reply] = $call->recv();
+        $this->assertSame($second, $reply);
+
+        [$reply, $status, $response] = $call->recv();
+        $this->assertNull($reply);
+        $this->assertSame(0, $status);
+        $this->assertFalse($response->pipeline);
+    }
+
     public function testOversizedMessageFailsFastWithResourceExhaustedBeforeBodyIsRead()
     {
         // The prefix announces 5MB while only 512 body bytes ever arrive: the

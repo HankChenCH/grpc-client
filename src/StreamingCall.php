@@ -16,6 +16,7 @@ use Hyperf\Grpc\Parser;
 use Hyperf\Grpc\StatusCode;
 use Hyperf\GrpcClient\Exception\GrpcClientException;
 use RuntimeException;
+use Swoole\Http2\Response as Http2Response;
 
 class StreamingCall
 {
@@ -131,6 +132,10 @@ class StreamingCall
             if ($message !== null) {
                 // The chunk that completed the message carries its headers and
                 // status; its data becomes the whole length-prefixed record.
+                // A message buffered whole by an earlier chunk (servers may
+                // coalesce records into one frame) has no completing chunk in
+                // this call, so a synthesized empty response carries it.
+                $chunk ??= new Http2Response();
                 $chunk->data = $message;
                 return Parser::parseResponse($chunk, $this->deserialize);
             }
