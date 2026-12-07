@@ -506,8 +506,12 @@ class GrpcClient
                         // interval for this and all following connections.
                         $this->keepaliveInterval *= 2;
                         $dead = true;
-                    } elseif ($this->getErrCode() === 104) {
-                        // The socket close surfaced on recv (FIN observed).
+                    } elseif ($this->getErrCode() !== 110) {
+                        // recv() failed without a timeout: the socket-level
+                        // close surfaced (FIN/RST/EOF/GOAWAY with another
+                        // code). A hard death needs no window — and treating
+                        // it here keeps the loop from spinning on instantly
+                        // failing recvs.
                         $dead = true;
                     } elseif ($pingSentAt !== null) {
                         if ($now - $pingSentAt >= $this->keepaliveConfirmTimeout) {

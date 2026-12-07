@@ -157,6 +157,65 @@ class KeepaliveRebuildTest extends TestCase
         $this->assertSame(0, $status->code);
     }
 
+    public function testRebuildBackoffGrowsByMultiplierCapsAtMaxAndResetsAfterSuccess()
+    {
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'timeout' => 0.5,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 10,
+            'keepalive_confirm_timeout' => 2,
+            'keepalive_rebuild_initial_backoff' => 0.5,
+            'keepalive_rebuild_multiplier' => 1.6,
+            'keepalive_rebuild_max_backoff' => 1.2,
+            'keepalive_rebuild_jitter' => 0,
+        ]);
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+
+        // Hostile server: FIN the established connection (an instant hard
+        // death) and RST every later accept — each failed rebuild attempt
+        // surfaces as a mock accept timestamp, making the backoff series
+        // observable (验收标准 5: 连续失败按初始×倍率递增且不超上限).
+        // acceptTimes[0] is the initial request's connection; the rebuild
+        // attempts follow it.
+        self::$server->refuse();
+        $this->waitForAcceptCount(4, 15.0);
+        $times = self::$server->acceptTimes();
+        // Waits precede attempts: gap1 = 0.5 × 1.6 = 0.8, gap2 = min(0.5 × 1.6², 1.2) = 1.2 (cap reached).
+        $this->assertEqualsWithDelta(0.8, $times[2] - $times[1], 0.25, 'second wait must grow by the multiplier');
+        $this->assertEqualsWithDelta(1.2, $times[3] - $times[2], 0.3, 'third wait must be capped at max_backoff');
+
+        // Server recovers: the next attempt succeeds (accept #5).
+        self::$server->serveAll();
+        $this->pollUntilOk($client, 10.0, 'the request after the recovered server');
+
+        // Second failure series: the gap between its first two attempts must
+        // restart at initial × multiplier = 0.8 — a carried counter would be
+        // capped at 1.2 (验收标准 5: 重建成功后计数重置).
+        self::$server->refuse();
+        $this->waitForAcceptCount(7, 15.0);
+        $times = self::$server->acceptTimes();
+        $this->assertEqualsWithDelta(0.8, $times[6] - $times[5], 0.3, 'the counter must reset after a successful rebuild');
+
+        self::$server->serveAll();
+        $this->pollUntilOk($client, 10.0, 'the request after the second rebuild');
+    }
+
+    protected function waitForAcceptCount(int $count, float $deadlineSeconds): void
+    {
+        $deadline = microtime(true) + $deadlineSeconds;
+        while (microtime(true) < $deadline) {
+            if (count(self::$server->acceptTimes()) >= $count) {
+                return;
+            }
+            System::sleep(0.05);
+        }
+        $this->fail(sprintf('expected %d connection attempts within %.1fs, saw %d', $count, $deadlineSeconds, count(self::$server->acceptTimes())));
+    }
+
     /**
      * Waits until the callable reports success, polling to ride out the
      * rebuild window; failures inside the window are the documented

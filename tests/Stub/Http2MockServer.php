@@ -195,6 +195,10 @@ class Http2MockServer
 
     private function handle(Socket $connection): void
     {
+        // Refused connections are counted and timestamped too: the RST'd
+        // accepts are exactly the observation points of the rebuild loop.
+        $id = ++$this->connectionSequence;
+        $this->acceptTimes[$id] = microtime(true);
         if ($this->refuseNewConnections) {
             // RST the backlog connection: the client's connect() fails fast.
             $connection->setOption(SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0]);
@@ -202,9 +206,7 @@ class Http2MockServer
             return;
         }
 
-        $id = ++$this->connectionSequence;
         $this->connections[$id] = $connection;
-        $this->acceptTimes[$id] = microtime(true);
         $this->respondOnConnection[$id] = $this->serveNewConnections;
 
         if (! $this->readPreface($connection)) {
