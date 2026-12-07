@@ -261,6 +261,41 @@ class KeepaliveRebuildTest extends TestCase
         $this->assertSame(10, $client->_getGrpcClient()->getKeepaliveInterval());
     }
 
+    public function testCloseTerminatesRebuildLoopAfterDeathWhileDisconnected()
+    {
+        $this->getContainer();
+        $client = new HiClient('127.0.0.1:' . self::MOCK_PORT, [
+            'retry_attempts' => 0,
+            'timeout' => 0.5,
+            'keepalive_enabled' => true,
+            'keepalive_interval' => 10,
+            'keepalive_confirm_timeout' => 2,
+            'keepalive_rebuild_initial_backoff' => 0.1,
+            'keepalive_rebuild_max_backoff' => 0.3,
+            'keepalive_rebuild_jitter' => 0,
+        ]);
+
+        [$reply, $status] = $client->sayHello()->wait();
+        $this->assertSame(0, $status->code);
+
+        // Hostile server: instant death (FIN) and a refused port afterwards,
+        // so the rebuild loop spins with a short backoff.
+        self::$server->refuse();
+        $this->waitForAcceptCount(4, 15.0);
+
+        // close() while disconnected — mid-rebuild, isConnected() already
+        // false: the rebuild loop must stop. A background loop with endless
+        // connection attempts that the caller cannot cancel is a leak.
+        $client->_getGrpcClient()->close();
+        $attemptsAtClose = count(self::$server->acceptTimes());
+        System::sleep(1.5);
+        $this->assertSame(
+            $attemptsAtClose,
+            count(self::$server->acceptTimes()),
+            'no further rebuild attempts may happen after close()'
+        );
+    }
+
     protected function waitForAcceptCount(int $count, float $deadlineSeconds): void
     {
         $deadline = microtime(true) + $deadlineSeconds;

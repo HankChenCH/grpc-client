@@ -101,6 +101,15 @@ class GrpcClient
 
     private int $waitStatus = Status::WAIT_PENDDING;
 
+    /**
+     * Close intent, independent of connection existence: once close() is
+     * called it must stay observable even while the connection is already
+     * torn down (e.g. between a keepalive death and a successful rebuild),
+     * because the rebuild loop watches this flag and isConnected() no
+     * longer holds in that window. Cleared by start() on a fresh lifecycle.
+     */
+    private bool $closed = false;
+
     private ?Channel $waitYield = null;
 
     /**
@@ -159,6 +168,11 @@ class GrpcClient
         if (! $this->getHttpClient()->connect()) {
             throw new GrpcClientException('Connect failed, error=' . $this->getHttpClient()->errMsg, $this->getHttpClient()->errCode);
         }
+
+        // Fresh connection lifecycle: a close() recorded while disconnected
+        // (e.g. during a rebuild window of a previous lifecycle) no longer
+        // applies.
+        $this->closed = false;
 
         $this->mainCoroutineId = Coroutine::id();
 
@@ -434,6 +448,12 @@ class GrpcClient
      */
     private function wait(int $type, $yield = true): bool
     {
+        if ($type === Status::WAIT_CLOSE || $type === Status::WAIT_CLOSE_FORCE) {
+            // Record the close intent before any early return: while the
+            // connection is already torn down (mid-rebuild window) the
+            // rebuild loop must still observe the request.
+            $this->closed = true;
+        }
         if (! $this->isConnected()) {
             return false;
         }
@@ -631,19 +651,31 @@ class GrpcClient
     }
 
     /**
+     * Whether a close has been requested: either flagged directly by
+     * close() (works while disconnected) or via the wait status of an
+     * in-flight close flow.
+     */
+    private function closeRequested(): bool
+    {
+        return $this->closed || $this->waitStatus !== Status::WAIT_PENDDING;
+    }
+
+    /**
      * Reconnects with the official backoff model (实现决策 2): each attempt
      * is preceded by a wait that grows from the initial backoff by the
      * multiplier, capped at the maximum, randomized by the jitter; the
      * attempt itself is bounded by the rebuild connect timeout. The failure
      * counter is local to one death episode, so a successful rebuild makes
      * the next one start at the initial backoff again. Returns false when a
-     * close was requested meanwhile — the caller must abandon the loop.
+     * close was requested meanwhile — the caller must abandon the loop. The
+     * close check is flag-based, so a close() landing while disconnected
+     * (this very window) is honored too.
      */
     private function rebuildConnection(): bool
     {
-        for ($attempt = 1; $this->waitStatus === Status::WAIT_PENDDING; ++$attempt) {
+        for ($attempt = 1; ! $this->closeRequested(); ++$attempt) {
             $this->sleepInterruptibly($this->rebuildDelay($attempt));
-            if ($this->waitStatus !== Status::WAIT_PENDDING) {
+            if ($this->closeRequested()) {
                 return false;
             }
             $httpClient = $this->buildHttp2Client($this->rebuildConnectTimeout);
@@ -672,7 +704,7 @@ class GrpcClient
     private function sleepInterruptibly(float $seconds): void
     {
         $deadline = microtime(true) + $seconds;
-        while ($this->waitStatus === Status::WAIT_PENDDING && ($remaining = $deadline - microtime(true)) > 0) {
+        while (! $this->closeRequested() && ($remaining = $deadline - microtime(true)) > 0) {
             Coroutine::sleep(min(0.5, $remaining));
         }
     }
