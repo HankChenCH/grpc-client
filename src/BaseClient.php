@@ -109,6 +109,16 @@ class BaseClient
         array $options = []
     ) {
         $options['headers'] = ($options['headers'] ?? []) + $metadata;
+        // Decision card ② (spec 20261207-e8e3 实现决策 4): while the routed
+        // connection is declared dead and rebuilding, new requests fail right
+        // here with UNAVAILABLE — no queueing behind the rebuild, no retry
+        // storm (aligned with grpc-go TRANSIENT_FAILURE); the caller retries.
+        if ($this->_getGrpcClient()->isRebuilding()) {
+            throw new GrpcClientException(
+                sprintf('Connection to %s is rebuilding, the request is rejected immediately', $this->hostname),
+                StatusCode::UNAVAILABLE
+            );
+        }
         $streamId = retry($this->options['retry_attempts'] ?? 3, function () use ($method, $argument, $options) {
             $streamId = $this->send($this->buildRequest($method, $argument, $options));
             if ($streamId <= 0) {

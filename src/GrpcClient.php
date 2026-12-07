@@ -110,6 +110,15 @@ class GrpcClient
      */
     private bool $closed = false;
 
+    /**
+     * Death-to-rebuilt window (spec 20261207-e8e3 决策卡②): from the
+     * moment the connection is declared dead until the rebuild succeeds,
+     * new requests are rejected immediately with UNAVAILABLE instead of
+     * being queued behind the rebuild. Stays true when the rebuild loop is
+     * abandoned by close() — the client is gone for good in that lifecycle.
+     */
+    private bool $rebuilding = false;
+
     private ?Channel $waitYield = null;
 
     /**
@@ -173,6 +182,7 @@ class GrpcClient
         // (e.g. during a rebuild window of a previous lifecycle) no longer
         // applies.
         $this->closed = false;
+        $this->rebuilding = false;
 
         $this->mainCoroutineId = Coroutine::id();
 
@@ -211,6 +221,15 @@ class GrpcClient
     public function isStreamExist(int $streamId): bool
     {
         return isset($this->recvChannelMap[$streamId]);
+    }
+
+    /**
+     * Whether the connection is inside the death-to-rebuilt window (决策卡②):
+     * declared dead by the keepalive probe, its rebuild not finished yet.
+     */
+    public function isRebuilding(): bool
+    {
+        return $this->rebuilding;
     }
 
     public function isRunning(): bool
@@ -569,12 +588,16 @@ class GrpcClient
                         // Declare death: tear the socket down even when the
                         // peer vanished silently (connected flag may still
                         // read true), end in-flight streams with the
-                        // UNAVAILABLE notice (实现决策 5), then rebuild.
+                        // UNAVAILABLE notice (实现决策 5), reject new
+                        // requests for the whole rebuild window (决策卡②),
+                        // then rebuild.
+                        $this->rebuilding = true;
                         $this->getHttpClient()->close();
                         $this->clearRecvChannels(true);
                         if (! $this->rebuildConnection()) {
                             break;
                         }
+                        $this->rebuilding = false;
                         $lastActivityAt = microtime(true);
                         $pingSentAt = null;
                     }
