@@ -172,10 +172,25 @@ class Http2MockServer
 
     public function pingCount(?int $connectionId = null): int
     {
-        $times = $connectionId === null
+        return count($this->pingTimesOf($connectionId));
+    }
+
+    /**
+     * @return float[]
+     */
+    public function pingTimes(?int $connectionId = null): array
+    {
+        return $this->pingTimesOf($connectionId);
+    }
+
+    /**
+     * @return float[]
+     */
+    private function pingTimesOf(?int $connectionId): array
+    {
+        return $connectionId === null
             ? array_merge(...array_values($this->pingTimes ?: [[]]))
             : ($this->pingTimes[$connectionId] ?? []);
-        return count($times);
     }
 
     public function resetStats(): void

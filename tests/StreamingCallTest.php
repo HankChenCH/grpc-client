@@ -238,7 +238,10 @@ class StreamingCallTest extends TestCase
             $call->recv();
             $this->fail('recv() after the stream ended must raise the existing disconnect error');
         } catch (GrpcClientException $exception) {
-            $this->assertSame(StatusCode::INTERNAL, $exception->getCode());
+            // spec 20261207-e8e3 实现决策 5 (ticket 20261207-db2b): the
+            // streaming disconnect exception keeps its type, its code moves
+            // INTERNAL → UNAVAILABLE — the round's single behavior change.
+            $this->assertSame(StatusCode::UNAVAILABLE, $exception->getCode());
         }
     }
 
