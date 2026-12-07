@@ -91,6 +91,13 @@ class GrpcClient
             'max_message_length' => MessageDeframer::DEFAULT_MAX_MESSAGE_LENGTH,
         ];
         $this->options = $options + $defaultOptions;
+        $maxMessageLength = $this->options['max_message_length'];
+        if (! is_int($maxMessageLength) || $maxMessageLength <= 0) {
+            throw new InvalidArgumentException(sprintf(
+                'Option max_message_length must be a positive integer, got %s',
+                var_export($maxMessageLength, true)
+            ));
+        }
         $this->timeout = &$this->options['timeout'];
         $this->sendYield = &$this->options['send_yield'];
         $this->ssl = $this->options['ssl'] || $this->options['ssl_host_name'];
@@ -259,11 +266,12 @@ class GrpcClient
 
     /**
      * Receive-side message length limit used by the receive layer's LPM
-     * pre-check (send side stays unlimited).
+     * pre-check (send side stays unlimited). Validated as a positive integer
+     * at set() time.
      */
     public function getMaxMessageLength(): int
     {
-        return (int) $this->options['max_message_length'];
+        return $this->options['max_message_length'];
     }
 
     public function ping(): bool
