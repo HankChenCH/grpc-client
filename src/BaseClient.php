@@ -16,7 +16,6 @@ use Google\Protobuf\Internal\Message;
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Context\Context;
 use Hyperf\Coroutine\Channel\Pool as ChannelPool;
-use Hyperf\Coroutine\Locker;
 use Hyperf\Grpc\StatusCode;
 use Hyperf\GrpcClient\Exception\GrpcClientException;
 use InvalidArgumentException;
@@ -109,6 +108,16 @@ class BaseClient
         array $options = []
     ) {
         $options['headers'] = ($options['headers'] ?? []) + $metadata;
+        // Decision card ② (spec 20261207-e8e3 实现决策 4): while the routed
+        // connection is declared dead and rebuilding, new requests fail right
+        // here with UNAVAILABLE — no queueing behind the rebuild, no retry
+        // storm (aligned with grpc-go TRANSIENT_FAILURE); the caller retries.
+        if ($this->_getGrpcClient()->isRebuilding()) {
+            throw new GrpcClientException(
+                sprintf('Connection to %s is rebuilding, the request is rejected immediately', $this->hostname),
+                StatusCode::UNAVAILABLE
+            );
+        }
         $streamId = retry($this->options['retry_attempts'] ?? 3, function () use ($method, $argument, $options) {
             $streamId = $this->send($this->buildRequest($method, $argument, $options));
             if ($streamId <= 0) {
@@ -211,20 +220,28 @@ class BaseClient
         }
 
         $lockKey = sprintf('%s:start:%d', spl_object_hash($this), $key);
+        $lockWaitTimeout = $this->lockWaitTimeout();
 
-        if (Locker::lock($lockKey)) {
-            try {
-                $client->start(); // May throw exception
-            } catch (Throwable $e) {
-                $message = sprintf(
-                    'Grpc client start failed with error code %d when connect to %s',
-                    $client->getErrCode(),
-                    $this->hostname
-                );
-                throw new GrpcClientException($message, StatusCode::INTERNAL, $e);
-            } finally {
-                Locker::unlock($lockKey);
-            }
+        if (! TimeoutLocker::lock($lockKey, $lockWaitTimeout)) {
+            throw new GrpcClientException(sprintf(
+                'Timed out after %.3fs waiting for the start lock of %s (connection slot %d); the lock holder coroutine is presumed dead, retrying may succeed',
+                $lockWaitTimeout,
+                $this->hostname,
+                $key
+            ), StatusCode::INTERNAL);
+        }
+
+        try {
+            $client->start(); // May throw exception
+        } catch (Throwable $e) {
+            $message = sprintf(
+                'Grpc client start failed with error code %d when connect to %s',
+                $client->getErrCode(),
+                $this->hostname
+            );
+            throw new GrpcClientException($message, StatusCode::INTERNAL, $e);
+        } finally {
+            TimeoutLocker::unlock($lockKey);
         }
 
         return $client;
@@ -232,19 +249,20 @@ class BaseClient
 
     private function init()
     {
-        // Hazard note (out of scope here, future Locker-timeout ticket): if the
-        // holder coroutine is hard-killed (Coroutine::kill), finally never runs,
-        // the Locker channel never closes and contenders stay parked in
-        // pop(-1) forever.
+        // Bounded-wait contention lock (spec 20261207-e8e3 实现决策 7): a
+        // holder that dies without unlocking (kill skips finally) leaves the
+        // lock orphaned — TimeoutLocker wakes the contender with a timeout
+        // instead of parking it forever on a channel that will never close.
         $lockKey = sprintf('%s:init', spl_object_hash($this));
+        $lockWaitTimeout = $this->lockWaitTimeout();
 
         while (! $this->initialized) {
-            if (! Locker::lock($lockKey)) {
-                // Lost the race: Locker parks contenders until the holder
-                // unlocks, so initialization has completed unless the holder
-                // failed first. Reuse the result if ready, otherwise loop to
-                // take over the lock — never proceed uninitialized.
-                continue;
+            if (! TimeoutLocker::lock($lockKey, $lockWaitTimeout)) {
+                throw new GrpcClientException(sprintf(
+                    'Timed out after %.3fs waiting for the init lock of %s; the lock holder coroutine is presumed dead, retrying may succeed',
+                    $lockWaitTimeout,
+                    $this->hostname
+                ), StatusCode::INTERNAL);
             }
 
             try {
@@ -268,9 +286,34 @@ class BaseClient
 
                 $this->initialized = true;
             } finally {
-                Locker::unlock($lockKey);
+                TimeoutLocker::unlock($lockKey);
             }
         }
+    }
+
+    /**
+     * Bounded wait for the init/start contention locks (实现决策 7), in
+     * seconds. Generous by default so no legitimate holder — an in-memory
+     * init or a bounded connect at worst — can trip it; only a holder that
+     * stopped progressing does. Validated loudly: a silently-cast zero
+     * would turn every contended lock into an instant failure.
+     */
+    private function lockWaitTimeout(): float
+    {
+        $timeout = $this->options['lock_wait_timeout'] ?? 30.0;
+        if (! is_int($timeout) && ! is_float($timeout)) {
+            throw new InvalidArgumentException(sprintf(
+                'Option lock_wait_timeout must be a number, got %s',
+                var_export($timeout, true)
+            ));
+        }
+        if ($timeout <= 0) {
+            throw new InvalidArgumentException(sprintf(
+                'Option lock_wait_timeout must be a positive number, got %s',
+                var_export($timeout, true)
+            ));
+        }
+        return (float) $timeout;
     }
 
     private function buildRequest(string $method, Message $argument, array $options): Request
