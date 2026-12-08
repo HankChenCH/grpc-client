@@ -1,10 +1,11 @@
 ---
 id: 20261207-e8e3
-status: approved
+status: done
 need: 20261206-bedf
 round: 2
 created: 2026-12-07
 approved: 2026-12-07
+done: 2026-12-08
 ---
 # round 2：连接探活与自动重建
 
