@@ -26,11 +26,14 @@ use Hyperf\Engine\Channel;
  * and the timed-out caller receives false so it can fail with a clear
  * error and retry successfully.
  *
- * The presumption cuts both ways: a wait budget set below a legitimately
- * slow holder degrades mutual exclusion for the takeover window. The
- * budgets used by BaseClient are therefore generous by default
- * (lock_wait_timeout, 30s) and only triable by a holder that stopped
- * progressing.
+ * Takeover only ever claims a channel the caller itself has waited on to
+ * the end of its budget (the presumed-dead holder's); a budget that
+ * expires before any wait simply fails the caller and leaves the lock
+ * untouched. The presumption still cuts both ways: a budget shorter than a
+ * legitimately slow holder's critical section means that waited-out
+ * channel gets claimed while its holder progresses — the accepted
+ * degradation of a bounded-wait lock. The budgets used by BaseClient are
+ * therefore generous by default (lock_wait_timeout, 30s).
  */
 final class TimeoutLocker
 {
@@ -55,7 +58,12 @@ final class TimeoutLocker
             }
             $remaining = $deadline - microtime(true);
             if ($remaining <= 0) {
-                static::takeOver($key, $channel);
+                // The budget expired without any wait on this channel: fail
+                // the caller untouched. The slot here can only be a live
+                // holder's channel (a freed one is handled by the create
+                // branch) — and takeover is reserved for channels this
+                // caller has actually waited out (isTimeout below), never
+                // for a lock it merely observed.
                 return false;
             }
             $channel->pop($remaining);
