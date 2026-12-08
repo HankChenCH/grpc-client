@@ -1,8 +1,9 @@
 ---
 id: 20261206-bedf
-status: confirmed
+status: fulfilled
 created: 2026-12-06
 confirmed: 2026-12-07
+fulfilled: 2026-12-08
 ---
 # grpc-client 生产环境稳定性缺陷修复
 
